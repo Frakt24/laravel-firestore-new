@@ -9,6 +9,7 @@ use GuzzleHttp\Exception\GuzzleException;
 use GuzzleHttp\Exception\RequestException;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Support\Facades\Cache;
 use Psr\Http\Message\RequestInterface;
 use Frakt24\LaravelFirestore\Exceptions\ApiException;
@@ -27,6 +28,11 @@ class Firestore
      * The HTTP client instance.
      */
     protected HttpClient $httpClient;
+
+    /**
+     * The HTTP client used to fetch access tokens from Google.
+     */
+    protected HttpClient $authHttpClient;
 
     /**
      * The Firestore project ID.
@@ -62,7 +68,7 @@ class Firestore
      * Create a new Firestore instance.
      * @throws AuthenticationException|Exception
      */
-    public function __construct(array $config)
+    public function __construct(array $config, ?callable $httpHandler = null)
     {
         $this->projectId  = $config['project_id']   ?? '';
         $this->databaseId = $config['database_id']  ?? '(default)';
@@ -92,7 +98,12 @@ class Firestore
             throw AuthenticationException::credentialsNotFound();
         }
 
-        $stack = HandlerStack::create();
+        $this->authHttpClient = new HttpClient([
+            'handler' => HandlerStack::create($httpHandler),
+            'timeout' => self::AUTH_TIMEOUT,
+        ]);
+
+        $stack = HandlerStack::create($httpHandler);
         $stack->push(Middleware::mapRequest(function (RequestInterface $request) {
             return $request->withHeader('Authorization', 'Bearer ' . $this->getAccessToken());
         }));
@@ -119,39 +130,57 @@ class Firestore
      */
     private const TOKEN_EXPIRY_BUFFER = 120;
 
+    /**
+     * How long (seconds) one process may hold the renewal lock. Longer than AUTH_TIMEOUT.
+     */
+    private const RENEWAL_LOCK_SECONDS = 10;
+
+    /**
+     * How long (seconds) to wait for another process to renew the token.
+     */
+    private const RENEWAL_WAIT_SECONDS = 5;
+
+    /**
+     * How long (seconds) Google may take to answer a token request.
+     */
+    private const AUTH_TIMEOUT = 5.0;
+
     protected function getAccessToken(): string
     {
         $cacheKey = 'firestore_token_' . $this->projectId . ':' . $this->credentialsFingerprint;
-        $cached = Cache::get($cacheKey);
-        if (is_array($cached) && isset($cached['token'], $cached['expires_at']) && $cached['expires_at'] > time() + self::TOKEN_EXPIRY_BUFFER) {
-            return $cached['token'];
-        }
-
-        $lock = Cache::lock($cacheKey . '_lock', 10);
-        try {
-            $lock->block(5);
-
-            $cached = Cache::get($cacheKey);
-            if (is_array($cached) && isset($cached['token'], $cached['expires_at']) && $cached['expires_at'] > time() + self::TOKEN_EXPIRY_BUFFER) {
-                return $cached['token'];
-            }
-
-            $this->client->fetchAccessTokenWithAssertion();
-            $info = $this->client->getAccessToken();
-            $token = $info['access_token'] ?? '';
-            if ($token === '') {
-                throw AuthenticationException::invalidCredentials('Failed to obtain access token from Google.');
-            }
-
-            $expiresIn = (int) ($info['expires_in'] ?? 3600);
-            $expiresAt = time() + $expiresIn;
-            $ttl = max(60, $expiresIn - self::TOKEN_EXPIRY_BUFFER);
-            Cache::put($cacheKey, ['token' => $token, 'expires_at' => $expiresAt], $ttl);
-
+        $token = Cache::get($cacheKey);
+        if ($token) {
             return $token;
-        } finally {
-            optional($lock)->release();
         }
+
+        $lock = Cache::lock($cacheKey . '_lock', self::RENEWAL_LOCK_SECONDS);
+        try {
+            $lock->block(self::RENEWAL_WAIT_SECONDS);
+        } catch (LockTimeoutException) {
+            return $this->renewAccessToken($cacheKey);
+        }
+
+        try {
+            return Cache::get($cacheKey) ?: $this->renewAccessToken($cacheKey);
+        } finally {
+            $lock->release();
+        }
+    }
+
+    protected function renewAccessToken(string $cacheKey): string
+    {
+        // The Google client keeps its own copy of the token and would hand out the used one again.
+        $this->client->getCache()->clear();
+
+        $response = $this->client->fetchAccessTokenWithAssertion($this->authHttpClient);
+        $token = $response['access_token'] ?? '';
+        if ($token === '') {
+            throw AuthenticationException::invalidCredentials('Failed to obtain access token from Google.');
+        }
+
+        Cache::put($cacheKey, $token, (int) ($response['expires_in'] ?? 3600) - self::TOKEN_EXPIRY_BUFFER);
+
+        return $token;
     }
 
     protected function fingerprintFromKeyFile(string $keyFile): string
